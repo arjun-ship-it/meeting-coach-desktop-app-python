@@ -34,9 +34,13 @@ class AudioRecorder:
         self.active_sample_rate = self.sample_rate
         self.recordings_dir = recordings_dir
         self.current_file = None
-        self.recording_mode = "system"  # "system" or "microphone"
+        self.recording_mode = "system"  # "system", "microphone", or "both"
         self.pyaudio_instance = None
         self.stream = None
+        self.mic_stream = None  # For dual recording
+        self.system_stream = None  # For dual recording
+        self.mic_audio_data = []  # Separate buffer for mic data
+        self.system_audio_data = []  # Separate buffer for system data
         
         # Setup more detailed logging
         logging.basicConfig(
@@ -167,15 +171,18 @@ class AudioRecorder:
         self.logger.info(f"Microphone available: {self.mic_device is not None}")
     
     def set_recording_mode(self, mode):
-        """Set recording mode: 'system' for system audio, 'microphone' for mic input"""
-        if mode not in ["system", "microphone"]:
-            raise ValueError("Mode must be 'system' or 'microphone'")
+        """Set recording mode: 'system', 'microphone', or 'both' for simultaneous recording"""
+        if mode not in ["system", "microphone", "both"]:
+            raise ValueError("Mode must be 'system', 'microphone', or 'both'")
         
         if mode == "system" and not self.system_audio_available:
             raise ValueError("System audio recording not available on this system")
         
         if mode == "microphone" and self.mic_device is None:
             raise ValueError("Microphone recording not available")
+        
+        if mode == "both" and (not self.system_audio_available or self.mic_device is None):
+            raise ValueError("Both system audio and microphone must be available for dual recording")
             
         self.recording_mode = mode
         self.logger.info(f"Recording mode set to: {mode}")
@@ -187,6 +194,8 @@ class AudioRecorder:
             modes.append("system")
         if self.mic_device is not None:
             modes.append("microphone")
+        if self.system_audio_available and self.mic_device is not None:
+            modes.append("both")
         return modes
 
     def get_system_output_device_options(self):
@@ -213,6 +222,26 @@ class AudioRecorder:
         except Exception as e:
             self.logger.error(f"Error in sounddevice audio callback: {str(e)}")
     
+    def audio_callback_mic_dual(self, indata, frames, time, status):
+        """Callback for microphone in dual recording mode"""
+        try:
+            if status:
+                self.logger.warning(f'Mic callback status: {status}')
+            if self.recording and indata is not None:
+                self.mic_audio_data.append(indata.copy())
+        except Exception as e:
+            self.logger.error(f"Error in mic dual callback: {str(e)}")
+    
+    def audio_callback_system_dual(self, indata, frames, time, status):
+        """Callback for system audio in dual recording mode"""
+        try:
+            if status:
+                self.logger.warning(f'System callback status: {status}')
+            if self.recording and indata is not None:
+                self.system_audio_data.append(indata.copy())
+        except Exception as e:
+            self.logger.error(f"Error in system dual callback: {str(e)}")
+    
     def audio_callback_pyaudio(self, in_data, frame_count, time_info, status):
         """Callback for PyAudio (system audio recording)"""
         try:
@@ -236,11 +265,15 @@ class AudioRecorder:
         try:
             self.recording = True
             self.audio_data = []
+            self.mic_audio_data = []
+            self.system_audio_data = []
             
             if self.recording_mode == "microphone":
                 self._start_microphone_recording()
             elif self.recording_mode == "system":
                 self._start_system_recording()
+            elif self.recording_mode == "both":
+                self._start_dual_recording()
             else:
                 raise ValueError(f"Unknown recording mode: {self.recording_mode}")
                 
@@ -359,12 +392,115 @@ class AudioRecorder:
         except Exception as e:
             self.logger.error(f"Failed to start system audio recording: {e}")
             raise
+    
+    def _start_dual_recording(self):
+        """Start both microphone and system audio recording simultaneously"""
+        if self.mic_device is None:
+            raise Exception("No microphone device available for dual recording")
+        if not self.system_audio_available:
+            raise Exception("System audio not available for dual recording")
+        
+        try:
+            # Start microphone stream
+            self.active_sample_rate = self.sample_rate
+            self.mic_stream = sd.InputStream(
+                device=self.mic_device,
+                channels=self.channels,
+                samplerate=self.sample_rate,
+                callback=self.audio_callback_mic_dual
+            )
+            self.mic_stream.start()
+            self.logger.info(f"Microphone stream started on device {self.mic_device}")
+            
+            # Start system audio stream
+            target_device = getattr(self, 'wasapi_output_device', None)
+            if target_device is None:
+                raise Exception("No system audio device selected")
+            
+            dev_info = sd.query_devices(target_device)
+            device_name = dev_info.get('name', 'Unknown')
+            is_stereo_mix = 'stereo mix' in device_name.lower()
+            
+            if is_stereo_mix:
+                max_in_ch = int(dev_info.get('max_input_channels', 0) or 0)
+                if max_in_ch <= 0:
+                    raise Exception(f"Stereo Mix device has no input channels: {device_name}")
+                channel_candidates = [min(2, max_in_ch), 1] if max_in_ch >= 1 else [1]
+                wasapi_kwargs = {}
+            else:
+                max_out_ch = int(dev_info.get('max_output_channels', 0) or 0)
+                if max_out_ch <= 0:
+                    raise Exception(f"WASAPI device has no output channels: {device_name}")
+                channel_candidates = [min(2, max_out_ch), 1] if max_out_ch >= 1 else [1]
+                wasapi_kwargs = {}
+                if hasattr(sd, 'WASAPISettings'):
+                    wasapi_kwargs['extra_settings'] = sd.WASAPISettings(loopback=True)
+            
+            # Try to match sample rate with microphone
+            rate_candidates = [self.sample_rate]
+            try:
+                device_rate = int(dev_info.get('default_samplerate'))
+                if device_rate not in rate_candidates:
+                    rate_candidates.append(device_rate)
+            except Exception:
+                pass
+            
+            # Open system audio stream
+            opened = False
+            for rate in rate_candidates:
+                for ch in channel_candidates:
+                    try:
+                        self.system_stream = sd.InputStream(
+                            device=target_device,
+                            channels=ch,
+                            samplerate=rate,
+                            callback=self.audio_callback_system_dual,
+                            **wasapi_kwargs
+                        )
+                        self.system_stream.start()
+                        opened = True
+                        mode_desc = "Stereo Mix" if is_stereo_mix else "WASAPI Loopback"
+                        self.logger.info(f"System audio stream started using {mode_desc} on device {target_device} ({ch} ch @ {rate} Hz)")
+                        break
+                    except Exception as e_try:
+                        self.logger.debug(f"System stream open failed for ch={ch}, rate={rate}: {e_try}")
+                if opened:
+                    break
+            
+            if not opened:
+                # Clean up mic stream if system failed
+                self.mic_stream.stop()
+                self.mic_stream.close()
+                self.mic_stream = None
+                raise Exception("Failed to open system audio stream for dual recording")
+                
+            self.logger.info("Dual recording started successfully (microphone + system audio)")
+            
+        except Exception as e:
+            self.logger.error(f"Error starting dual recording: {e}")
+            # Clean up any opened streams
+            if hasattr(self, 'mic_stream') and self.mic_stream:
+                try:
+                    self.mic_stream.stop()
+                    self.mic_stream.close()
+                    self.mic_stream = None
+                except:
+                    pass
+            if hasattr(self, 'system_stream') and self.system_stream:
+                try:
+                    self.system_stream.stop()
+                    self.system_stream.close()
+                    self.system_stream = None
+                except:
+                    pass
+            raise
         
     def stop_recording(self):
         try:
             if self.recording:
                 self.recording = False
                 
+                # Handle single stream recording
                 if self.stream:
                     # Handle both PyAudio (stop_stream) and sounddevice (stop)
                     if hasattr(self.stream, 'stop_stream'):
@@ -373,8 +509,18 @@ class AudioRecorder:
                     else:
                         self.stream.stop()
                         self.stream.close()
-                    
                     self.stream = None
+                
+                # Handle dual stream recording
+                if self.mic_stream:
+                    self.mic_stream.stop()
+                    self.mic_stream.close()
+                    self.mic_stream = None
+                
+                if self.system_stream:
+                    self.system_stream.stop()
+                    self.system_stream.close()
+                    self.system_stream = None
                 
                 return self.save_recording()
         except Exception as e:
@@ -399,21 +545,32 @@ class AudioRecorder:
         
     def save_recording(self):
         try:
-            if not self.audio_data:
-                self.logger.error("No audio data collected")
-                return None
-                
-            self.logger.debug(f"Audio chunks collected: {len(self.audio_data)}")
-            
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = os.path.join(self.recordings_dir, f"recording_{timestamp}.wav")
             
             # Ensure directory exists
             os.makedirs(os.path.dirname(filename), exist_ok=True)
             
-            # Concatenate and check audio data
-            audio_data = np.concatenate(self.audio_data, axis=0)
-            self.logger.debug(f"Concatenated audio shape: {audio_data.shape}")
+            # Handle different recording modes
+            if self.recording_mode == "both":
+                # Dual recording - mix microphone and system audio
+                if not self.mic_audio_data and not self.system_audio_data:
+                    self.logger.error("No audio data collected from either source")
+                    return None
+                
+                audio_data = self._mix_dual_audio()
+                if audio_data is None:
+                    return None
+                    
+            else:
+                # Single source recording
+                if not self.audio_data:
+                    self.logger.error("No audio data collected")
+                    return None
+                    
+                self.logger.debug(f"Audio chunks collected: {len(self.audio_data)}")
+                audio_data = np.concatenate(self.audio_data, axis=0)
+                self.logger.debug(f"Concatenated audio shape: {audio_data.shape}")
             
             # Normalize audio data if needed
             if np.max(np.abs(audio_data)) > 1.0:
@@ -430,7 +587,8 @@ class AudioRecorder:
             
             # Verify file was created
             if os.path.exists(filename):
-                self.logger.info(f"Recording saved successfully: {filename}")
+                mode_desc = "dual (mic+system)" if self.recording_mode == "both" else self.recording_mode
+                self.logger.info(f"Recording saved successfully ({mode_desc}): {filename}")
                 return filename
             else:
                 raise Exception("File was not created after save attempt")
@@ -438,4 +596,60 @@ class AudioRecorder:
         except Exception as e:
             self.logger.error(f"Error saving recording: {str(e)}")
             self.logger.error(f"Traceback: {traceback.format_exc()}")
+            return None
+    
+    def _mix_dual_audio(self):
+        """Mix microphone and system audio data for dual recording"""
+        try:
+            mic_data = None
+            system_data = None
+            
+            # Process microphone data
+            if self.mic_audio_data:
+                mic_data = np.concatenate(self.mic_audio_data, axis=0)
+                self.logger.debug(f"Mic audio shape: {mic_data.shape}")
+            
+            # Process system audio data  
+            if self.system_audio_data:
+                system_data = np.concatenate(self.system_audio_data, axis=0)
+                self.logger.debug(f"System audio shape: {system_data.shape}")
+            
+            # If only one source has data, use that
+            if mic_data is None and system_data is not None:
+                self.logger.info("Only system audio captured, using system audio only")
+                return system_data
+            elif system_data is None and mic_data is not None:
+                self.logger.info("Only microphone captured, using microphone only")
+                return mic_data
+            elif mic_data is None and system_data is None:
+                self.logger.error("No audio data from either source")
+                return None
+            
+            # Both sources have data - mix them
+            # Ensure both have same number of channels
+            if mic_data.ndim == 1:
+                mic_data = mic_data.reshape(-1, 1)
+            if system_data.ndim == 1:
+                system_data = system_data.reshape(-1, 1)
+            
+            # Match channel count (use minimum)
+            target_channels = min(mic_data.shape[1], system_data.shape[1])
+            if mic_data.shape[1] > target_channels:
+                mic_data = mic_data[:, :target_channels]
+            if system_data.shape[1] > target_channels:
+                system_data = system_data[:, :target_channels]
+            
+            # Match length (use minimum)
+            min_length = min(len(mic_data), len(system_data))
+            mic_data = mic_data[:min_length]
+            system_data = system_data[:min_length]
+            
+            # Mix with 50% each source to avoid clipping
+            mixed_data = (mic_data * 0.5) + (system_data * 0.5)
+            
+            self.logger.info(f"Mixed dual audio: {mixed_data.shape} ({min_length} samples, {target_channels} channels)")
+            return mixed_data
+            
+        except Exception as e:
+            self.logger.error(f"Error mixing dual audio: {e}")
             return None

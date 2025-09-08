@@ -110,7 +110,16 @@ class MeetingCoachApp:
         available_modes = self.recorder.get_available_modes()
         
         # Create radio buttons for audio source selection
-        self.audio_source_var = ctk.StringVar(value="system" if "system" in available_modes else available_modes[0] if available_modes else "microphone")
+        # Prefer 'both' if available, then 'system', then first available
+        default_mode = "microphone"
+        if "both" in available_modes:
+            default_mode = "both"
+        elif "system" in available_modes:
+            default_mode = "system"
+        elif available_modes:
+            default_mode = available_modes[0]
+        
+        self.audio_source_var = ctk.StringVar(value=default_mode)
         
         if "system" in available_modes:
             self.system_radio = ctk.CTkRadioButton(
@@ -131,6 +140,16 @@ class MeetingCoachApp:
                 command=self.on_audio_source_change
             )
             self.mic_radio.pack(pady=2)
+        
+        if "both" in available_modes:
+            self.both_radio = ctk.CTkRadioButton(
+                self.audio_source_frame,
+                text="Both (System + Microphone)",
+                variable=self.audio_source_var,
+                value="both",
+                command=self.on_audio_source_change
+            )
+            self.both_radio.pack(pady=2)
         
         # Show warning if no audio sources available
         if not available_modes:
@@ -215,7 +234,10 @@ class MeetingCoachApp:
             self.record_button.configure(text="Stop Recording")
             
             # Show which audio source is being used
-            audio_source = self.recorder.recording_mode.title()
+            if self.recorder.recording_mode == "both":
+                audio_source = "System + Microphone"
+            else:
+                audio_source = self.recorder.recording_mode.title()
             self.status_label.configure(text=f"Status: Recording {audio_source} Audio...")
             
             self.recorder.start_recording()
